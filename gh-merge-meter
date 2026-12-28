@@ -15,6 +15,58 @@ query {
 }
 """
 
+BREAKDOWN = """
+query($cursor: String) {
+  viewer {
+    login
+    pullRequests(states: MERGED, first: 100, after: $cursor) {
+      totalCount
+      pageInfo { endCursor hasNextPage }
+      nodes {
+        id
+        repository { visibility }
+        mergedBy { login }
+        reviews { totalCount }
+      }
+    }
+  }
+}
+"""
+
+
+def breakdown():
+    """Fetch only aggregate inputs. Abort if the page sequence is inconsistent."""
+    counts = dict(public=0, private=0, internal=0, self_merged_without_review=0)
+    seen = set()
+    variables = {}
+    stats = None
+    while True:
+        viewer = github(BREAKDOWN, **variables)
+        page = viewer["pullRequests"]
+        if stats is None:
+            stats = progress(viewer)
+        elif stats != progress(viewer):
+            raise RuntimeError("Account or merge count changed during the scan. Retry.")
+        for pr in page["nodes"]:
+            if pr["id"] in seen:
+                raise RuntimeError("Repeated PR. Retry the scan.")
+            seen.add(pr["id"])
+            counts[pr["repository"]["visibility"].lower()] += 1
+            merger = pr["mergedBy"] or {}
+            if merger.get("login") == stats["login"] and pr["reviews"]["totalCount"] == 0:
+                counts["self_merged_without_review"] += 1
+        info = page["pageInfo"]
+        if not info["hasNextPage"]:
+            break
+        cursor = info["endCursor"]
+        if not cursor or cursor == variables.get("cursor") or not page["nodes"]:
+            raise RuntimeError("Missing or repeated GitHub cursor.")
+        variables["cursor"] = cursor
+    if len(seen) != stats["merged"]:
+        raise RuntimeError("Missing PRs. Retry the scan.")
+    stats["breakdown"] = counts
+    return stats
+
 
 def github(query, **variables):
     args = ["gh", "api", "graphql", "-f", "query=" + query]
@@ -46,15 +98,22 @@ def render(stats):
         lines.append("All tracked milestones reached.")
     else:
         lines.append(f"{stats['remaining']} more to reach {stats['next_milestone']}.")
+    if "breakdown" in stats:
+        counts = stats["breakdown"]
+        lines.append(f"{counts['public']} public, {counts['private']} private, {counts['internal']} internal.")
+        lines.append(f"{counts['self_merged_without_review']} self-merged with zero reviews.")
     return "\n".join(lines)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Print a JSON object")
+    parser.add_argument(
+        "--breakdown", action="store_true", help="Count visibility and self-merges without reviews"
+    )
     args = parser.parse_args()
     try:
-        stats = progress(github(COUNTS))
+        stats = breakdown() if args.breakdown else progress(github(COUNTS))
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError) as error:
         print(f"Could not read PR totals. {error}", file=sys.stderr)
         return 1

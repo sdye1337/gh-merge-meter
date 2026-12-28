@@ -23,6 +23,12 @@ The milestones of 2, 16, 128 and 1,024 come from the [community guide to Pull Sh
 
 The extension makes a read-only request using your active account. The total can include private work. Output includes your login and counts. Keep that in mind when sharing a screenshot.
 
+## Merge breakdown
+
+Run `gh merge-meter --breakdown` to group merged PRs by repository visibility. It also counts your own PRs that you merged with zero recorded reviews. That count can overlap all three groups. Add `--json` for scripts.
+
+This mode reads up to 100 PRs per request. It uses current repository visibility and review counts, which can change after a merge. It skips repository names, PR titles and descriptions. If the total changes while the scan runs, try again.
+
 ## Local checks
 
 ```sh
