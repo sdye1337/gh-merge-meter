@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Read merged PR counts for the active GitHub CLI account."""
+import argparse
+import json
+import subprocess
+import sys
+
+MILESTONES = (2, 16, 128, 1024)
+COUNTS = """
+query {
+  viewer {
+    login
+    pullRequests(states: MERGED) { totalCount }
+  }
+}
+"""
+
+
+def github(query, **variables):
+    args = ["gh", "api", "graphql", "-f", "query=" + query]
+    for key, value in variables.items():
+        args.extend(["-f", key + "=" + value])
+    result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise RuntimeError("GitHub request failed. Check gh auth status and your API quota.")
+    payload = json.loads(result.stdout)
+    if payload.get("errors"):
+        raise RuntimeError("GitHub returned an incomplete result.")
+    return payload["data"]["viewer"]
+
+
+def progress(viewer):
+    total = viewer["pullRequests"]["totalCount"]
+    goal = next((n for n in MILESTONES if total < n), None)
+    return {
+        "login": viewer["login"],
+        "merged": total,
+        "next_milestone": goal,
+        "remaining": goal - total if goal is not None else 0,
+    }
+
+
+def render(stats):
+    lines = [f"@{stats['login']} authored {stats['merged']} merged pull requests."]
+    if stats["next_milestone"] is None:
+        lines.append("All tracked milestones reached.")
+    else:
+        lines.append(f"{stats['remaining']} more to reach {stats['next_milestone']}.")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="Print a JSON object")
+    args = parser.parse_args()
+    try:
+        stats = progress(github(COUNTS))
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError) as error:
+        print(f"Could not read PR totals. {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(stats) if args.json else render(stats))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
