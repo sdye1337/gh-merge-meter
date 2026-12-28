@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Read merged PR counts and optional community stats for your GitHub CLI account."""
+"""Count merged PRs, inspect co-authorship or read public stats for your GitHub CLI account."""
 import argparse
 import json
+import re
 import subprocess
 import sys
 
@@ -63,24 +64,56 @@ query($cursor: String) {
 """
 
 
+COAUTHORS = """
+fragment Credits on Commit {
+  authors(first: 100) {
+    totalCount
+    nodes { user { isViewer } }
+  }
+}
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  viewer { id }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id state headRefOid
+      mergeCommit { ...Credits }
+      commits(first: 25, after: $cursor) {
+        totalCount
+        pageInfo { endCursor hasNextPage }
+        nodes { id commit { ...Credits } }
+      }
+    }
+  }
+}
+"""
+
+
 def pages(query, field):
+    def fetch(**cursor):
+        viewer = github(query, **cursor)
+        return viewer, (viewer["login"], viewer["pullRequests"]["totalCount"])
+
+    return scan(field, fetch)
+
+
+def scan(field, fetch):
     """Reject partial scans instead of publishing inconsistent totals."""
     seen = set()
     cursors = set()
     variables = {}
     expected = None
     while True:
-        viewer = github(query, **variables)
-        page = viewer[field]
-        signature = (viewer["login"], viewer["pullRequests"]["totalCount"], page["totalCount"])
+        parent, identity = fetch(**variables)
+        page = parent[field]
+        signature = (identity, page["totalCount"])
         if expected is not None and signature != expected:
-            raise RuntimeError("Account or count changed during the scan. Retry.")
+            raise RuntimeError("Account, PR or count changed during the scan. Retry.")
         expected = signature
         for node in page["nodes"]:
             if node["id"] in seen:
                 raise RuntimeError("Repeated record. Retry the scan.")
             seen.add(node["id"])
-        yield viewer, page["nodes"]
+        yield parent, page["nodes"]
         info = page["pageInfo"]
         if not info["hasNextPage"]:
             if len(seen) != page["totalCount"]:
@@ -94,7 +127,7 @@ def pages(query, field):
 
 
 def breakdown():
-    counts = dict(public=0, private=0, internal=0, self_merged_without_review=0)
+    counts = {"public": 0, "private": 0, "internal": 0, "self_merged_without_review": 0}
     for viewer, nodes in pages(BREAKDOWN, "pullRequests"):
         for pr in nodes:
             counts[pr["repository"]["visibility"].lower()] += 1
@@ -126,17 +159,67 @@ def community():
     return stats
 
 
+def pr_reference(value):
+    match = re.fullmatch(r"([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)#([1-9][0-9]{0,9})", value)
+    if not match or int(match[3]) > 2147483647:
+        raise argparse.ArgumentTypeError("Use OWNER/REPO#NUMBER with a positive PR number.")
+    return match[1], match[2], int(match[3])
+
+
+def credits(commit):
+    """Only count accounts that GitHub has linked to authors of this one commit."""
+    authors = commit["authors"]
+    if len(authors["nodes"]) != authors["totalCount"]:
+        raise RuntimeError("Incomplete author list. Cannot verify this commit.")
+    linked = [item["user"]["isViewer"] for item in authors["nodes"] if item["user"]]
+    return {
+        "shared": True in linked and False in linked,
+        "unlinked_credits": authors["totalCount"] - len(linked),
+    }
+
+
+def coauthors(ref):
+    owner, name, number = ref
+
+    def fetch(**cursor):
+        data = graphql(COAUTHORS, owner=owner, name=name, number=number, **cursor)
+        pr = (data.get("repository") or {}).get("pullRequest")
+        if not pr:
+            raise RuntimeError("Pull request unavailable. Check the reference and account access.")
+        return pr, (data["viewer"]["id"], pr["id"], pr["state"], pr["headRefOid"])
+
+    shared = unlinked = 0
+    for pr, nodes in scan("commits", fetch):
+        for node in nodes:
+            info = credits(node["commit"])
+            shared += info["shared"]
+            unlinked += info["unlinked_credits"]
+    merge = pr["mergeCommit"] if pr["state"] == "MERGED" else None
+    return {
+        "state": pr["state"], "commits": pr["commits"]["totalCount"],
+        "shared_commits": shared, "unlinked_credits": unlinked,
+        "merge_commit": credits(merge) if merge else None,
+    }
+
+
 def github(query, **variables):
+    return graphql(query, **variables)["viewer"]
+
+
+def graphql(query, **variables):
     args = ["gh", "api", "graphql", "-f", "query=" + query]
     for key, value in variables.items():
-        args.extend(["-f", key + "=" + value])
-    result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        args.extend(["-F" if isinstance(value, int) else "-f", f"{key}={value}"])
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("GitHub request timed out. Retry.") from exc
     if result.returncode:
         raise RuntimeError("GitHub request failed. Check gh auth status and your API quota.")
     payload = json.loads(result.stdout)
     if payload.get("errors"):
         raise RuntimeError("GitHub returned an incomplete result.")
-    return payload["data"]["viewer"]
+    return payload["data"]
 
 
 def milestone(total, thresholds):
@@ -164,7 +247,31 @@ def report(show_breakdown, show_community):
     return stats
 
 
+def render_coauthors(stats):
+    def unlinked(item):
+        n = item["unlinked_credits"]
+        return "1 unlinked author entry" if n == 1 else f"{n} unlinked author entries"
+
+    lines = [
+        f"PR status is {stats['state']}.",
+        f"GitHub credits you and another account on {stats['shared_commits']}/{stats['commits']} PR commits.",
+        f"{unlinked(stats)} across those commits.",
+    ]
+    merge = stats["merge_commit"]
+    if merge:
+        if merge["shared"]:
+            lines.append("The merge commit credits you and another account.")
+        else:
+            lines.append("The merge commit shows no shared credit with you.")
+        lines.append(f"{unlinked(merge)} on the merge commit.")
+    elif stats["state"] == "MERGED":
+        lines.append("Merge commit unavailable.")
+    return "\n".join(lines)
+
+
 def render(stats):
+    if "shared_commits" in stats:
+        return render_coauthors(stats)
     lines = [f"@{stats['login']} authored {stats['merged']} merged pull requests."]
     if stats["next_milestone"] is None:
         lines.append("All tracked milestones reached.")
@@ -196,9 +303,15 @@ def main():
     parser.add_argument(
         "--breakdown", action="store_true", help="Count visibility and self-merges without reviews"
     )
+    parser.add_argument(
+        "--coauthors", type=pr_reference, metavar="OWNER/REPO#NUMBER",
+        help="Check shared authorship on one PR and its merge commit"
+    )
     args = parser.parse_args()
+    if args.coauthors and (args.breakdown or args.community):
+        parser.error("--coauthors works separately from --breakdown and --community")
     try:
-        stats = report(args.breakdown, args.community)
+        stats = coauthors(args.coauthors) if args.coauthors else report(args.breakdown, args.community)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError) as error:
         print(f"Could not read GitHub totals. {error}", file=sys.stderr)
         return 1

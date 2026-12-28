@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import runpy
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -52,6 +53,100 @@ def pr(key, visibility="PRIVATE", login="example", reviews=0):
         "mergedBy": {"login": login} if login else None,
         "reviews": {"totalCount": reviews},
     }
+
+
+def author_page(credits, *, cursor=None, total=None, head="head", state="MERGED", merge=None):
+    def commit(values):
+        nodes = [{"user": {"isViewer": me} if me is not None else None} for me in values]
+        return {"authors": {"nodes": nodes, "totalCount": len(nodes)}}
+
+    return {"viewer": {"id": "viewer-id"}, "repository": {"pullRequest": {
+        "state": state, "id": "pr-id", "headRefOid": head,
+        "mergeCommit": commit(merge) if merge is not None else None,
+        "commits": {
+            "totalCount": total if total is not None else len(credits),
+            "nodes": [{"id": key, "commit": commit(authors)} for key, authors in credits.items()],
+            "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor},
+        },
+    }}}
+
+
+class CoauthorTests(unittest.TestCase):
+    def scan(self, *pages):
+        fn = meter["coauthors"]
+        with patch.dict(fn.__globals__, {"graphql": unittest.mock.Mock(side_effect=pages)}):
+            return fn(("example", "private-repo", 7))
+
+    def test_multiple_people_on_different_commits_are_not_coauthors(self):
+        result = self.scan(author_page({"a": [True], "b": [False], "c": [True, True]},
+                                       state="OPEN"))
+        self.assertEqual(result["shared_commits"], 0)
+        self.assertIsNone(result["merge_commit"])
+        self.assertIn("OPEN", meter["render"](result))
+
+    def test_separate_merge_and_unlinked_credits(self):
+        result = self.scan(author_page({"a": [True, False]}, cursor="more", total=2),
+                           author_page({"b": [True, None]}, total=2, merge=[True]))
+        self.assertEqual(result, {
+            "state": "MERGED", "commits": 2, "shared_commits": 1, "unlinked_credits": 1,
+            "merge_commit": {"shared": False, "unlinked_credits": 0},
+        })
+        self.assertIn("1/2", meter["render"](result))
+
+    def test_incomplete_authors_or_new_head_fail_the_scan(self):
+        page = author_page({"a": [True]})
+        node = page["repository"]["pullRequest"]["commits"]["nodes"][0]
+        node["commit"]["authors"]["totalCount"] = 2
+        with self.assertRaisesRegex(RuntimeError, "author"):
+            self.scan(page)
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            self.scan(author_page({"a": [True]}, cursor="more", total=2),
+                      author_page({"b": [False]}, total=2, head="different"))
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.scan({"viewer": {"id": "viewer-id"}, "repository": None})
+
+    @patch("subprocess.run")
+    def test_cli_reports_linked_merge_without_identifiers(self, run):
+        run.return_value.returncode = 0
+        page = author_page({"secret-id": [True, False]}, merge=[True, False, None])
+        run.return_value.stdout = json.dumps({"data": page})
+        out = io.StringIO()
+        args = ["gh-merge-meter", "--coauthors", "example/secret-repo#7", "--json"]
+        with contextlib.redirect_stdout(out), patch.object(sys, "argv", args):
+            self.assertEqual(meter["main"](), 0)
+        self.assertEqual(json.loads(out.getvalue())["merge_commit"],
+                         {"shared": True, "unlinked_credits": 1})
+        for private in ("viewer-id", "secret-repo", "pr-id", "secret-id", "example"):
+            self.assertNotIn(private, out.getvalue())
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("number=7") - 1], "-F")
+        self.assertIn("name=secret-repo", argv)
+
+    @patch("subprocess.run")
+    def test_timeout_keeps_request_arguments_private(self, run):
+        run.side_effect = subprocess.TimeoutExpired(["gh", "name=secret-repo"], 30)
+        err = io.StringIO()
+        args = ["gh-merge-meter", "--coauthors", "example/secret-repo#7"]
+        with contextlib.redirect_stderr(err), patch.object(sys, "argv", args):
+            self.assertEqual(meter["main"](), 1)
+        self.assertIn("timed out", err.getvalue())
+        self.assertNotIn("secret-repo", err.getvalue())
+
+    def test_absent_merge_commit_is_not_a_negative_result(self):
+        result = self.scan(author_page({"a": [True, False]}))
+        self.assertIn("Merge commit unavailable", meter["render"](result))
+        self.assertIsNone(result["merge_commit"])
+
+    @patch("subprocess.run")
+    def test_invalid_refs_and_mixed_modes_fail_before_request(self, run):
+        for args in (["repo"], ["o/r#0"], ["o/r#2147483648"], ["o/r#2", "--community"],
+                     ["o/r#1", "--breakdown"], ["o/r#1?key=value"], ["o/r#x"]):
+            with contextlib.redirect_stderr(io.StringIO()), patch.object(
+                sys, "argv", ["gh-merge-meter", "--coauthors", *args]
+            ), self.assertRaises(SystemExit) as exc:
+                meter["main"]()
+            self.assertEqual(exc.exception.code, 2)
+        run.assert_not_called()
 
 
 class BreakdownTests(unittest.TestCase):
