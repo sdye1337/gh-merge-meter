@@ -1,4 +1,8 @@
+import contextlib
+import io
+import json
 import runpy
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -80,3 +84,110 @@ class BreakdownTests(unittest.TestCase):
         changed["pullRequests"]["totalCount"] = 3
         with self.assertRaisesRegex(RuntimeError, "changed"):
             self.scan(page([pr("a")], "more"), changed)
+
+
+def answer(key, visibility="PUBLIC", repo_id=42, **fields):
+    return {
+        "id": key, "isAnswer": True, "isMinimized": False, "viewerDidAuthor": True,
+        "discussion": {"repository": {"databaseId": repo_id, "visibility": visibility}},
+        **fields,
+    }
+
+
+def community_page(nodes, stars=None, cursor=None, total=None):
+    return {
+        "login": "example", "pullRequests": {"totalCount": 2},
+        "originals": {"nodes": [] if stars is None else [{"stargazerCount": stars}]},
+        "answers": {
+            "totalCount": len(nodes) if total is None else total, "nodes": nodes,
+            "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor},
+        },
+    }
+
+
+class CommunityTests(unittest.TestCase):
+    def scan(self, *pages, breakdown=False):
+        fn = meter["report"]
+        fetch = unittest.mock.Mock(side_effect=pages)
+        with patch.dict(fn.__globals__, {"github": fetch}):
+            return fn(breakdown, True)
+
+    def test_only_visible_public_answers_in_project_repositories(self):
+        first = [
+            answer("accepted"), answer("hidden", isMinimized=True),
+            answer("secret", "PRIVATE"), answer("internal", "INTERNAL"),
+            answer("forum", repo_id=301573344), answer("other", viewerDidAuthor=False),
+            answer("pending", isAnswer=False),
+        ]
+        result = self.scan(
+            community_page(first, 16, "more", 8),
+            community_page([answer("also-accepted")], 16, total=8),
+        )
+        self.assertEqual(result["community"], {
+            "accepted_answers": {"count": 2, "next_milestone": 8, "remaining": 6},
+            "most_stars": {"count": 16, "next_milestone": 128, "remaining": 112},
+        })
+        self.assertNotIn("secret", json.dumps(result))
+        self.assertNotIn("also-accepted", meter["render"](result))
+        self.assertIn("2/8 accepted answers", meter["render"](result))
+        self.assertIn("16/128 stars", meter["render"](result))
+
+    def test_empty_account_and_fork_filter(self):
+        result = self.scan(community_page([]))
+        self.assertEqual(result["community"]["most_stars"]["count"], 0)
+        self.assertEqual(result["community"]["accepted_answers"]["remaining"], 2)
+        for clause in ("isFork: false", "ownerAffiliations: [OWNER]", "privacy: PUBLIC",
+                       "field: STARGAZERS", "direction: DESC", "onlyAnswers: true"):
+            self.assertIn(clause, meter["COMMUNITY"])
+
+    def test_final_milestones(self):
+        result = self.scan(community_page([answer(i) for i in range(32)], 4096))
+        for item in result["community"].values():
+            self.assertIsNone(item["next_milestone"])
+            self.assertEqual(item["remaining"], 0)
+        self.assertNotIn("/None", meter["render"](result))
+
+    def test_incomplete_or_repeated_results_fail(self):
+        with self.assertRaisesRegex(RuntimeError, "Missing"):
+            self.scan(community_page([], total=1))
+        with self.assertRaisesRegex(RuntimeError, "Repeated"):
+            self.scan(community_page([answer(1), answer(1)]))
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            self.scan(community_page([answer(1)], cursor="next", total=2),
+                      community_page([answer(2)], total=3))
+        with self.assertRaisesRegex(RuntimeError, "cursor"):
+            self.scan(*(community_page([answer(i)], cursor=c, total=4)
+                        for i, c in enumerate(["first", "next", "first"])))
+
+    def test_combined_scan_rejects_account_switch(self):
+        changed = page([pr(1), pr(2)])
+        changed["login"] = "someone-else"
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            self.scan(community_page([]), changed, breakdown=True)
+
+    def test_cli_json_combines_both_reports_without_identifiers(self):
+        out = io.StringIO()
+        fn = meter["main"]
+        fetch = unittest.mock.Mock(side_effect=[
+            community_page([answer("comment-id")], 12),
+            page([pr("pr-id"), pr("other-pr", "PUBLIC", "another-user")]),
+        ])
+        with patch.dict(fn.__globals__, {"github": fetch}), contextlib.redirect_stdout(out), \
+                patch.object(sys, "argv", ["gh-merge-meter", "--community", "--breakdown", "--json"]):
+            self.assertEqual(fn(), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["merged"], 2)
+        self.assertEqual(payload["community"]["most_stars"]["remaining"], 4)
+        self.assertEqual(payload["breakdown"]["public"], 1)
+        for private in ("comment-id", "pr-id", "another-user"):
+            self.assertNotIn(private, out.getvalue())
+
+    def test_default_command_uses_one_request_and_keeps_original_schema(self):
+        fn = meter["report"]
+        viewer = {"login": "example", "pullRequests": {"totalCount": 0}}
+        fetch = unittest.mock.Mock(return_value=viewer)
+        with patch.dict(fn.__globals__, {"github": fetch}):
+            self.assertEqual(fn(False, False), {
+                "login": "example", "merged": 0, "next_milestone": 2, "remaining": 2,
+            })
+        fetch.assert_called_once_with(meter["COUNTS"])

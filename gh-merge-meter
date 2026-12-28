@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Read merged PR counts for the active GitHub CLI account."""
+"""Read merged PR counts and optional community stats for your GitHub CLI account."""
 import argparse
 import json
 import subprocess
 import sys
 
 MILESTONES = (2, 16, 128, 1024)
+ANSWER_MILESTONES = (2, 8, 16, 32)
+STAR_MILESTONES = (16, 128, 512, 4096)
+# community/community on github.com. Using the ID avoids requesting repo names.
+COMMUNITY_REPO_ID = 301573344
 COUNTS = """
 query {
   viewer {
@@ -34,37 +38,91 @@ query($cursor: String) {
 """
 
 
-def breakdown():
-    """Fetch only aggregate inputs. Abort if the page sequence is inconsistent."""
-    counts = dict(public=0, private=0, internal=0, self_merged_without_review=0)
+COMMUNITY = """
+query($cursor: String) {
+  viewer {
+    login
+    pullRequests(states: MERGED) { totalCount }
+    originals: repositories(first: 1, privacy: PUBLIC, isFork: false,
+        ownerAffiliations: [OWNER], orderBy: {field: STARGAZERS, direction: DESC}) {
+      nodes { stargazerCount }
+    }
+    answers: repositoryDiscussionComments(first: 100, onlyAnswers: true, after: $cursor) {
+      totalCount
+      pageInfo { endCursor hasNextPage }
+      nodes {
+        id
+        isAnswer
+        viewerDidAuthor
+        isMinimized
+        discussion { repository { databaseId visibility } }
+      }
+    }
+  }
+}
+"""
+
+
+def pages(query, field):
+    """Reject partial scans instead of publishing inconsistent totals."""
     seen = set()
+    cursors = set()
     variables = {}
-    stats = None
+    expected = None
     while True:
-        viewer = github(BREAKDOWN, **variables)
-        page = viewer["pullRequests"]
-        if stats is None:
-            stats = progress(viewer)
-        elif stats != progress(viewer):
-            raise RuntimeError("Account or merge count changed during the scan. Retry.")
-        for pr in page["nodes"]:
-            if pr["id"] in seen:
-                raise RuntimeError("Repeated PR. Retry the scan.")
-            seen.add(pr["id"])
-            counts[pr["repository"]["visibility"].lower()] += 1
-            merger = pr["mergedBy"] or {}
-            if merger.get("login") == stats["login"] and pr["reviews"]["totalCount"] == 0:
-                counts["self_merged_without_review"] += 1
+        viewer = github(query, **variables)
+        page = viewer[field]
+        signature = (viewer["login"], viewer["pullRequests"]["totalCount"], page["totalCount"])
+        if expected is not None and signature != expected:
+            raise RuntimeError("Account or count changed during the scan. Retry.")
+        expected = signature
+        for node in page["nodes"]:
+            if node["id"] in seen:
+                raise RuntimeError("Repeated record. Retry the scan.")
+            seen.add(node["id"])
+        yield viewer, page["nodes"]
         info = page["pageInfo"]
         if not info["hasNextPage"]:
-            break
+            if len(seen) != page["totalCount"]:
+                raise RuntimeError("Missing records. Retry the scan.")
+            return
         cursor = info["endCursor"]
-        if not cursor or cursor == variables.get("cursor") or not page["nodes"]:
+        if not cursor or cursor in cursors or not page["nodes"]:
             raise RuntimeError("Missing or repeated GitHub cursor.")
+        cursors.add(cursor)
         variables["cursor"] = cursor
-    if len(seen) != stats["merged"]:
-        raise RuntimeError("Missing PRs. Retry the scan.")
+
+
+def breakdown():
+    counts = dict(public=0, private=0, internal=0, self_merged_without_review=0)
+    for viewer, nodes in pages(BREAKDOWN, "pullRequests"):
+        for pr in nodes:
+            counts[pr["repository"]["visibility"].lower()] += 1
+            merger = pr["mergedBy"] or {}
+            if merger.get("login") == viewer["login"] and pr["reviews"]["totalCount"] == 0:
+                counts["self_merged_without_review"] += 1
+    stats = progress(viewer)
     stats["breakdown"] = counts
+    return stats
+
+
+def community():
+    answers = 0
+    for viewer, nodes in pages(COMMUNITY, "answers"):
+        for comment in nodes:
+            repo = comment["discussion"]["repository"]
+            if (
+                comment["isAnswer"] and comment["viewerDidAuthor"] and not comment["isMinimized"]
+                and repo["visibility"] == "PUBLIC" and repo["databaseId"] != COMMUNITY_REPO_ID
+            ):
+                answers += 1
+    originals = viewer["originals"]["nodes"]
+    stars = originals[0]["stargazerCount"] if originals else 0
+    stats = progress(viewer)
+    stats["community"] = {
+        "accepted_answers": {"count": answers, **milestone(answers, ANSWER_MILESTONES)},
+        "most_stars": {"count": stars, **milestone(stars, STAR_MILESTONES)},
+    }
     return stats
 
 
@@ -81,15 +139,29 @@ def github(query, **variables):
     return payload["data"]["viewer"]
 
 
-def progress(viewer):
-    total = viewer["pullRequests"]["totalCount"]
-    goal = next((n for n in MILESTONES if total < n), None)
+def milestone(total, thresholds):
+    goal = next((n for n in thresholds if total < n), None)
     return {
-        "login": viewer["login"],
-        "merged": total,
         "next_milestone": goal,
         "remaining": goal - total if goal is not None else 0,
     }
+
+
+def progress(viewer):
+    total = viewer["pullRequests"]["totalCount"]
+    return {"login": viewer["login"], "merged": total, **milestone(total, MILESTONES)}
+
+
+def report(show_breakdown, show_community):
+    if not show_community:
+        return breakdown() if show_breakdown else progress(github(COUNTS))
+    stats = community()
+    if show_breakdown:
+        detail = breakdown()
+        if (stats["login"], stats["merged"]) != (detail["login"], detail["merged"]):
+            raise RuntimeError("Account or merge count changed between scans. Retry.")
+        stats["breakdown"] = detail["breakdown"]
+    return stats
 
 
 def render(stats):
@@ -102,6 +174,16 @@ def render(stats):
         counts = stats["breakdown"]
         lines.append(f"{counts['public']} public, {counts['private']} private, {counts['internal']} internal.")
         lines.append(f"{counts['self_merged_without_review']} self-merged with zero reviews.")
+    if "community" in stats:
+        for key, label in [
+            ("accepted_answers", "accepted answers in public project discussions"),
+            ("most_stars", "stars on your most starred public repo (forks excluded)"),
+        ]:
+            item = stats["community"][key]
+            goal = item["next_milestone"]
+            count = item["count"]
+            lines.append(f"{count}/{goal} {label}." if goal else f"{count} {label}. Top milestone reached.")
+        lines.append(f"Check awarded badges at https://github.com/{stats['login']}?tab=achievements")
     return "\n".join(lines)
 
 
@@ -109,13 +191,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Print a JSON object")
     parser.add_argument(
+        "--community", action="store_true", help="Show public accepted answers and top star count"
+    )
+    parser.add_argument(
         "--breakdown", action="store_true", help="Count visibility and self-merges without reviews"
     )
     args = parser.parse_args()
     try:
-        stats = breakdown() if args.breakdown else progress(github(COUNTS))
+        stats = report(args.breakdown, args.community)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError) as error:
-        print(f"Could not read PR totals. {error}", file=sys.stderr)
+        print(f"Could not read GitHub totals. {error}", file=sys.stderr)
         return 1
     print(json.dumps(stats) if args.json else render(stats))
     return 0
