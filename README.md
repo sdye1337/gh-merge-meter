@@ -10,6 +10,7 @@ You need Python 3.9 or later and an authenticated GitHub CLI.
 gh extension install sdye1337/gh-merge-meter
 gh merge-meter
 gh merge-meter --community
+gh merge-meter --coauthors 'OWNER/REPO#123'
 gh merge-meter --json
 ```
 
@@ -39,6 +40,22 @@ Run `gh merge-meter --community` to see two more counts and a link to your achie
 The targets for [Galaxy Brain](https://github.com/christianalberto/github-profile-achievements#galaxy-brain) and [Starstruck](https://github.com/christianalberto/github-profile-achievements#starstruck) are community estimates. These counts reflect what is visible now. A repo can lose stars or change visibility after GitHub awards a badge.
 
 Combine the options with `gh merge-meter --community --breakdown --json`. The `community` object gives the count, next milestone and remaining amount for each metric. At the highest tracked tier, `next_milestone` is `null` and `remaining` is zero.
+
+## Check one pull request
+
+Run `gh merge-meter --coauthors 'OWNER/REPO#123'` with your own PR reference. GitHub can show you and a collaborator on the same commit inside a PR, then list a single author on the merge commit. The report checks both.
+
+```text
+PR status is MERGED.
+GitHub credits you and another account on 1/1 PR commits.
+0 unlinked author entries across those commits.
+The merge commit shows no shared credit with you.
+0 unlinked author entries on the merge commit.
+```
+
+An unlinked entry means GitHub returned no account for that author. Review the [co-author email requirements](https://docs.github.com/en/pull-requests/committing-changes-to-your-project/creating-and-editing-commits/creating-a-commit-with-multiple-authors) if you expected a match. GitHub decides whether a commit counts toward an achievement.
+
+The check requests up to 25 commits at a time and stops if a commit has more than 100 authors. It skips author names, emails and commit messages. Use `--json` for scripts. A missing merge commit appears as `null`. Run `--community` and `--breakdown` separately from this check.
 
 ## Merge breakdown
 
